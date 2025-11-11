@@ -1,0 +1,87 @@
+# SAE E2E Workflow Configuration
+experiment_name: "mindeye2_sae_e2e"
+description: "End-to-end SAE training for CLIP embeddings of MindEye2 based on fMRI data"
+
+# Paths
+base_dir: "/mnt/polished-lake/home/alowet/MindEyeV2/src"
+checkpoints_dir: "sae_checkpoints"
+data_path: "."  # Path to NSD data
+cache_dir: "."  # Path to model checkpoints
+
+# Model configuration
+model:
+  name: "final_subj01_pretrained_40sess_24bs"  # MindEye2 checkpoint name
+  subj: 1
+  hidden_dim: 4096
+  n_blocks: 4
+  clip_seq_dim: 256
+  clip_emb_dim: 1664
+  device: "cuda"
+  dtype: "float16"
+  d_model: 1664  # CLIP embedding dimension (not hidden_dim!)
+
+# Training data configuration
+training_data:
+  num_sessions: 40  # Number of fMRI sessions to use
+  use_webdataset: true
+  batch_size: 8  # Per-device batch size for data loading
+
+# SAE architecture
+sae:
+  d_in: 1664  # CLIP embedding dimension
+  expansion_factor: 8  # 1664 * 8 = 13,312 features
+  k: 64  # TopK sparsity
+  aux_k: 256  # Auxiliary sparsity for dead feature revival
+  dead_feature_threshold: 100000  # Consider feature dead after this many steps
+  normalize_decoder: true
+  normalization_constant: 1.0
+  device: "cuda"
+
+# Training configuration
+training:
+  # Core training parameters
+  n_epochs: 1  # Single epoch for initial training
+  # batch_size: 32768  # Original value for text tokens
+  batch_size: 8192  # Reduced: fMRI has ~30k tokens vs millions for text, still sufficient for stable gradients
+  # learning_rate: 5e-5  # Original for text
+  learning_rate: 3e-4  # Increased: smaller dataset needs higher LR for single epoch convergence
+  weight_decay: 0.01  # Unchanged: standard value for SAE training
+  device: "cuda"
+
+  # Optimization
+  gradient_accumulation_steps: 1
+  clip_grad_max_norm: 1.0
+
+  # SAE-specific parameters
+  aux_loss_weight: 0.3  # Unchanged: standard for dead feature revival
+  aux_warmup_fraction: 0.1  # Unchanged
+
+  # Learning rate scheduling
+  use_lr_scheduler: true
+  lr_warmup_fraction: 0.1  # Unchanged
+  lr_cooldown_fraction: 0.1  # Unchanged
+
+  # Logging and checkpointing
+  # log_every: 10  # Original: too frequent for smaller dataset
+  log_every: 50  # Reduced logging frequency to reduce overhead
+  eval_every: 1000  # Periodic detailed evaluation
+  save_every: 1
+
+  # Experiment tracking
+  experiment_tracking:
+    enabled: true
+    backend: "wandb"
+    project: "mindeye2_sae"  # Renamed for clarity
+    tags: ["sae", "nsd", "mindeye2", "diffusion_prior"]
+
+# Activation extraction configuration
+activation_extraction:
+  activations_dataset: "prior_out_activations"  # Descriptive name
+  # batch_size: 8  # Original for text tokenization
+  batch_size: 16  # Increased: fMRI forward passes can handle larger batches than LLM
+  # n_shards: 10  # Original
+  n_shards: 20  # Increased for better parallelism and smaller shard sizes
+  # buffer_size: 32  # Original
+  buffer_size: 128  # Increased: more efficient disk I/O with larger buffers
+  store_provenance: true  # NEW: Store COCO image indices for max-activating examples
+  use_distributed: true  # NEW: Enable accelerate for multi-GPU activation extraction

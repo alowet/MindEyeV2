@@ -708,7 +708,7 @@ class GNet8_Encoder():
         self.x_size = subject_sizes[self.subject]
         
         # Reload joined GNet model files
-        self.joined_checkpoint = torch.load(model_path, map_location=self.device)
+        self.joined_checkpoint = torch.load(model_path, map_location=self.device, weights_only=False)
         
         self.subjects = list(self.joined_checkpoint['voxel_mask'].keys())
         self.gnet8j_voxel_mask = self.joined_checkpoint['voxel_mask']

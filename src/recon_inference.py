@@ -145,6 +145,9 @@ for test_i, (behav, past_behav, future_behav, old_behav) in enumerate(test_dl):
 test_images_idx = test_images_idx.astype(int)
 test_voxels_idx = test_voxels_idx.astype(int)
 
+# 0 = COCO IDX (73K) (used to index coco_images_224_float16.hdf5)
+torch.save(np.unique(test_images_idx), f"evals/{model_name}/{model_name}_test_images_idx.pt")
+
 assert (test_i+1) * num_test == len(test_voxels) == len(test_images_idx)
 print(test_i, len(test_voxels), len(test_images_idx), len(np.unique(test_images_idx)))
 
@@ -319,11 +322,12 @@ print("vector_suffix", vector_suffix.shape)
 model.to(device)
 model.eval().requires_grad_(False)
 
-# all_images = None
 all_blurryrecons = None
 all_recons = None
 all_predcaptions = []
 all_clipvoxels = None
+all_backbones = None
+all_prior_out = None
 
 minibatch_size = 1
 num_samples_per_image = 1
@@ -351,6 +355,8 @@ with torch.no_grad(), torch.cuda.amp.autocast(dtype=torch.float16):
                 voxel = torch.vstack((voxel, test_voxels[None,locs]))
         voxel = voxel.to(device)
         
+        # there are 3 repetitions of the same image in the batch. Compute the outputs
+        # of model.backbone (BrainNetwork) for each repetition individually, then average the outputs.
         for rep in range(3):
             voxel_ridge = model.ridge(voxel[:,[rep]],0) # 0th index of subj_list
             backbone0, clip_voxels0, blurry_image_enc0 = model.backbone(voxel_ridge)
@@ -372,10 +378,26 @@ with torch.no_grad(), torch.cuda.amp.autocast(dtype=torch.float16):
         else:
             all_clipvoxels = torch.vstack((all_clipvoxels, clip_voxels.cpu()))
         
+        print("all_clipvoxels", all_clipvoxels.shape)
+
+        # Save backbone outputs
+        if all_backbones is None:
+            all_backbones = backbone.cpu()
+        else:
+            all_backbones = torch.vstack((all_backbones, backbone.cpu()))
+        print("all_backbones", all_backbones.shape)
+        
         # Feed voxels through OpenCLIP-bigG diffusion prior
         prior_out = model.diffusion_prior.p_sample_loop(backbone.shape, 
                         text_cond = dict(text_embed = backbone), 
                         cond_scale = 1., timesteps = 20)
+        
+        # save prior outputs
+        if all_prior_out is None:
+            all_prior_out = prior_out.cpu()
+        else:
+            all_prior_out = torch.concat((all_prior_out, prior_out.cpu()), dim=0)
+        print("all_prior_out", all_prior_out.shape)
         
         pred_caption_emb = clip_convert(prior_out)
         generated_ids = clip_text_model.generate(pixel_values=pred_caption_emb, max_length=20)
@@ -427,13 +449,15 @@ if blurry_recon:
         
 # saving
 print(all_recons.shape)
-# # You can find the all_images file on huggingface: https://huggingface.co/datasets/pscotti/mindeyev2/tree/main/evals
-# torch.save(all_images,"evals/all_images.pt") 
+# You can find the all_images file on huggingface: https://huggingface.co/datasets/pscotti/mindeyev2/tree/main/evals
+torch.save(all_images,"evals/all_images.pt") 
 if blurry_recon:
     torch.save(all_blurryrecons,f"evals/{model_name}/{model_name}_all_blurryrecons.pt")
 torch.save(all_recons,f"evals/{model_name}/{model_name}_all_recons.pt")
 torch.save(all_predcaptions,f"evals/{model_name}/{model_name}_all_predcaptions.pt")
 torch.save(all_clipvoxels,f"evals/{model_name}/{model_name}_all_clipvoxels.pt")
+torch.save(all_backbones,f"evals/{model_name}/{model_name}_all_backbones.pt")
+torch.save(all_prior_out,f"evals/{model_name}/{model_name}_all_prior_out.pt")
 print(f"saved {model_name} outputs!")
 
 if not utils.is_interactive():

@@ -1,6 +1,5 @@
 #!/bin/bash
-#SBATCH --account=topfmri
-#SBATCH --partition=a80
+#SBATCH --partition=h200-reserved
 #SBATCH --job-name=eyeinference
 #SBATCH --nodes=1              
 #SBATCH --ntasks-per-node=1     # should = number of gpus
@@ -8,7 +7,6 @@
 #SBATCH --time=12:00:00          # total run time limit (HH:MM:SS)
 #SBATCH -e slurms/%j.err        # first create a "slurms" folder in current directory to store logs
 #SBATCH -o slurms/%j.out
-#SBATCH --comment=medarc
 #SBATCH --no-requeue
 
 source ~/.bashrc
