@@ -2,6 +2,15 @@ wandb/
 train_logs/
 slurms/
 
+# big files
+*.hdf5
+*.npy
+*.pth
+*.pt
+*.ckpt
+*.safetensors
+.vscode/
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]
