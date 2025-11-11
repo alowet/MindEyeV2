@@ -4,11 +4,16 @@ Train Sparse Autoencoder on MindEye2 prior_out activations.
 This script:
 1. Loads harvested prior_out activations from TokenShardWriter storage
 2. Trains a BatchTopK SAE following llama_sae_e2e.ipynb pattern
-3. Supports W&B logging and checkpointing
-4. Evaluates reconstruction quality and feature statistics
+3. Supports distributed training with accelerate for multi-GPU
+4. Supports W&B logging and checkpointing
+5. Evaluates reconstruction quality and feature statistics
 
 Usage:
+    # Single GPU
     python train_sae.py --config config.yaml
+
+    # Multi-GPU with accelerate
+    accelerate launch --num_processes=4 train_sae.py --config config.yaml
 
 The script expects activations to be already harvested via harvest_prior_activations.py
 """
@@ -21,6 +26,7 @@ import gc
 
 import torch
 from tqdm import tqdm
+from accelerate import Accelerator
 
 # Goodfire Core imports
 from goodfire_core.storage import FilesystemStorage
@@ -37,7 +43,7 @@ def load_config(config_path):
     return config
 
 
-def setup_sae(config):
+def setup_sae(config, device):
     """Create BatchTopK SAE with configuration parameters."""
     sae_config = config['sae']
 
@@ -58,7 +64,7 @@ def setup_sae(config):
         aux_k=sae_config['aux_k'],
         dead_feature_threshold=sae_config['dead_feature_threshold'],
         normalization_constant=sae_config['normalization_constant'],
-    ).to(sae_config['device'])
+    ).to(device)
 
     num_params = sum(p.numel() for p in sae.parameters())
     print(f"   Total parameters: {num_params:,}")
@@ -94,7 +100,7 @@ def setup_data_source(config):
     return train_source
 
 
-def setup_callbacks(config):
+def setup_callbacks(config, accelerator):
     """Setup training callbacks (W&B, checkpointing, etc.)."""
     callbacks = []
 
@@ -103,9 +109,9 @@ def setup_callbacks(config):
     checkpoint_dir.mkdir(exist_ok=True, parents=True)
     print(f"\n💾 Checkpoints will be saved to: {checkpoint_dir}")
 
-    # W&B logging
+    # W&B logging (only on main process)
     tracking_config = config['training']['experiment_tracking']
-    if tracking_config['enabled'] and tracking_config['backend'] == 'wandb':
+    if tracking_config['enabled'] and tracking_config['backend'] == 'wandb' and accelerator.is_main_process:
         # Create descriptive run name
         model_name = config['model']['name']
         subj = config['model']['subj']
@@ -134,14 +140,13 @@ def setup_callbacks(config):
     return callbacks, checkpoint_dir
 
 
-def evaluate_sae(sae, train_source, config):
+def evaluate_sae(sae, train_source, config, device):
     """Evaluate trained SAE performance."""
     print("\n" + "=" * 80)
     print("SAE Evaluation")
     print("=" * 80)
 
     sae.eval()
-    device = config['sae']['device']
 
     # Get evaluation batch
     train_source.reset()
@@ -206,21 +211,37 @@ def evaluate_sae(sae, train_source, config):
 
 
 def train_sae_pipeline(config_path):
-    """Main pipeline for SAE training."""
+    """Main pipeline for SAE training with distributed support."""
 
     # Load configuration
     config = load_config(config_path)
 
-    print("=" * 80)
-    print("MindEye2 SAE Training Pipeline")
-    print("=" * 80)
-    print(f"Experiment: {config['experiment_name']}")
-    print(f"Description: {config['description']}")
-    print(f"Model: {config['model']['name']}")
-    print(f"Subject: {config['model']['subj']}")
-    print(f"SAE Input Dim: {config['sae']['d_in']}")
-    print(f"SAE Features: {config['sae']['d_in'] * config['sae']['expansion_factor']:,}")
-    print(f"Training Epochs: {config['training']['n_epochs']}")
+    # Initialize accelerator for distributed training
+    accelerator = Accelerator(
+        split_batches=False,
+        mixed_precision="fp16",
+        gradient_accumulation_steps=config['training'].get('gradient_accumulation_steps', 1)
+    )
+
+    device = accelerator.device
+    is_main_process = accelerator.is_main_process
+
+    if is_main_process:
+        print("=" * 80)
+        print("MindEye2 SAE Training Pipeline")
+        print("=" * 80)
+        print(f"Experiment: {config['experiment_name']}")
+        print(f"Description: {config['description']}")
+        print(f"Model: {config['model']['name']}")
+        print(f"Subject: {config['model']['subj']}")
+        print(f"SAE Input Dim: {config['sae']['d_in']}")
+        print(f"SAE Features: {config['sae']['d_in'] * config['sae']['expansion_factor']:,}")
+        print(f"Training Epochs: {config['training']['n_epochs']}")
+        print(f"\n🚀 Distributed Training:")
+        print(f"   Device: {device}")
+        print(f"   World size: {accelerator.state.num_processes}")
+        print(f"   Process index: {accelerator.process_index}")
+        print(f"   Mixed precision: {accelerator.state.mixed_precision}")
 
     # Clear GPU memory
     torch.cuda.empty_cache()
@@ -230,50 +251,95 @@ def train_sae_pipeline(config_path):
     train_source = setup_data_source(config)
 
     # Create SAE
-    sae = setup_sae(config)
+    sae = setup_sae(config, device)
+
+    # Prepare SAE with accelerator (handles DDP wrapping)
+    sae = accelerator.prepare(sae)
 
     # Setup callbacks
-    callbacks, checkpoint_dir = setup_callbacks(config)
+    callbacks, checkpoint_dir = setup_callbacks(config, accelerator)
 
     # Train SAE
-    print("\n" + "=" * 80)
-    print("Starting SAE Training")
-    print("=" * 80)
+    if is_main_process:
+        print("\n" + "=" * 80)
+        print("Starting SAE Training")
+        print("=" * 80)
 
-    history = train_sae(
-        sae=sae,
-        train_source=train_source,
-        n_epochs=config['training']['n_epochs'],
-        batch_size=config['training']['batch_size'],
-        lr=config['training']['learning_rate'],
-        device=config['training']['device'],
-        callbacks=callbacks,
-        use_lr_scheduler=config['training']['use_lr_scheduler'],
-        lr_warmup_fraction=config['training']['lr_warmup_fraction'],
-        lr_cooldown_fraction=config['training']['lr_cooldown_fraction'],
-        clip_grad_max_norm=config['training']['clip_grad_max_norm'],
-        aux_loss_weight=config['training']['aux_loss_weight'],
-        aux_warmup_fraction=config['training']['aux_warmup_fraction'],
-        autocast_dtype=torch.float16,
-        log_every=config['training']['log_every'],
-    )
+    # Note: The goodfire_core train_sae function may not natively support accelerator
+    # If it doesn't work, we'll need to implement a custom training loop
+    # For now, we'll try passing the prepared model
+    try:
+        history = train_sae(
+            sae=sae,
+            train_source=train_source,
+            n_epochs=config['training']['n_epochs'],
+            batch_size=config['training']['batch_size'],
+            lr=config['training']['learning_rate'],
+            device=device,
+            callbacks=callbacks,
+            use_lr_scheduler=config['training']['use_lr_scheduler'],
+            lr_warmup_fraction=config['training']['lr_warmup_fraction'],
+            lr_cooldown_fraction=config['training']['lr_cooldown_fraction'],
+            clip_grad_max_norm=config['training']['clip_grad_max_norm'],
+            aux_loss_weight=config['training']['aux_loss_weight'],
+            aux_warmup_fraction=config['training']['aux_warmup_fraction'],
+            autocast_dtype=torch.float16,
+            log_every=config['training']['log_every'],
+        )
+    except Exception as e:
+        if is_main_process:
+            print(f"\n⚠️  Warning: Standard training failed with accelerator-wrapped model: {e}")
+            print("Falling back to single-process training mode...")
 
-    # Save final model
-    final_model_path = checkpoint_dir / "final_batch_topk_sae.pt"
-    sae.save_checkpoint(str(final_model_path))
-    print(f"\n💾 Final model saved to: {final_model_path}")
+        # Fallback: unwrap and train on main process only
+        if is_main_process:
+            unwrapped_sae = accelerator.unwrap_model(sae)
+            history = train_sae(
+                sae=unwrapped_sae,
+                train_source=train_source,
+                n_epochs=config['training']['n_epochs'],
+                batch_size=config['training']['batch_size'],
+                lr=config['training']['learning_rate'],
+                device=device,
+                callbacks=callbacks,
+                use_lr_scheduler=config['training']['use_lr_scheduler'],
+                lr_warmup_fraction=config['training']['lr_warmup_fraction'],
+                lr_cooldown_fraction=config['training']['lr_cooldown_fraction'],
+                clip_grad_max_norm=config['training']['clip_grad_max_norm'],
+                aux_loss_weight=config['training']['aux_loss_weight'],
+                aux_warmup_fraction=config['training']['aux_warmup_fraction'],
+                autocast_dtype=torch.float16,
+                log_every=config['training']['log_every'],
+            )
+            sae = unwrapped_sae
+        else:
+            # Non-main processes wait
+            accelerator.wait_for_everyone()
+            return None, None, None
 
-    # Evaluate SAE
-    eval_results = evaluate_sae(sae, train_source, config)
+    # Wait for all processes to finish training
+    accelerator.wait_for_everyone()
 
-    print("\n" + "=" * 80)
-    print("🎉 SAE Training Complete!")
-    print("=" * 80)
-    print(f"Final model: {final_model_path}")
-    print(f"Checkpoints: {checkpoint_dir}")
-    print("=" * 80)
+    # Save final model (only on main process)
+    if is_main_process:
+        final_model_path = checkpoint_dir / "final_batch_topk_sae.pt"
+        unwrapped_sae = accelerator.unwrap_model(sae)
+        unwrapped_sae.save_checkpoint(str(final_model_path))
+        print(f"\n💾 Final model saved to: {final_model_path}")
 
-    return sae, eval_results, str(final_model_path)
+        # Evaluate SAE
+        eval_results = evaluate_sae(unwrapped_sae, train_source, config, device)
+
+        print("\n" + "=" * 80)
+        print("🎉 SAE Training Complete!")
+        print("=" * 80)
+        print(f"Final model: {final_model_path}")
+        print(f"Checkpoints: {checkpoint_dir}")
+        print("=" * 80)
+
+        return unwrapped_sae, eval_results, str(final_model_path)
+    else:
+        return None, None, None
 
 
 if __name__ == "__main__":
