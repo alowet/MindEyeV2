@@ -10,6 +10,7 @@ slurms/
 *.ckpt
 *.safetensors
 .vscode/
+*.tar
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
