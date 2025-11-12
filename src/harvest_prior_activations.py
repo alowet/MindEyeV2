@@ -57,26 +57,40 @@ class PriorOutputHook:
         self.activations = None
 
 
-def load_mindeye_model(config, device):
+def load_mindeye_model(config, device, subj_list):
     """
     Load trained MindEye2 model without retraining.
-    Follows pattern from recon_inference.ipynb.
+    Follows pattern from Train.ipynb for multi-subject models.
     """
     model_config = config['model']
-    subj = model_config['subj']
     hidden_dim = model_config['hidden_dim']
     n_blocks = model_config['n_blocks']
     clip_seq_dim = model_config['clip_seq_dim']
     clip_emb_dim = model_config['clip_emb_dim']
     model_name = model_config['name']
+    multi_subject = model_config.get('multi_subject', False)
 
-    # Load voxel count
+    # Load voxel counts for all 8 subjects (needed for ridge layer)
     data_path = config['data_path']
-    f = h5py.File(f'{data_path}/betas_all_subj0{subj}_fp32_renorm.hdf5', 'r')
-    betas = f['betas'][:]
-    num_voxels = betas[0].shape[-1]
-    f.close()
-    print(f"num_voxels for subj0{subj}: {num_voxels}")
+    num_voxels_list = []
+
+    if multi_subject:
+        # Load voxel counts for ALL subjects (1-8) for ridge layer
+        print("Loading multi-subject model - creating ridge layers for 8-1=7 subjects")
+        for subj in subj_list:
+            f = h5py.File(f'{data_path}/betas_all_subj0{subj}_fp32_renorm.hdf5', 'r')
+            betas = f['betas'][:]
+            num_voxels_list.append(betas[0].shape[-1])
+            print(f"  num_voxels for subj0{subj}: {num_voxels_list[-1]}")
+            f.close()
+    else:
+        # Single subject mode
+        subj = config['model']['subj']
+        f = h5py.File(f'{data_path}/betas_all_subj0{subj}_fp32_renorm.hdf5', 'r')
+        betas = f['betas'][:]
+        num_voxels_list.append(betas[0].shape[-1])
+        print(f"num_voxels for subj0{subj}: {num_voxels_list[0]}")
+        f.close()
 
     # Create model structure (same as in training)
     class MindEyeModule(nn.Module):
@@ -99,7 +113,8 @@ def load_mindeye_model(config, device):
             out = self.linears[subj_idx](x[:,0]).unsqueeze(1)
             return out
 
-    model.ridge = RidgeRegression([num_voxels], out_features=hidden_dim)
+    model.ridge = RidgeRegression(num_voxels_list, out_features=hidden_dim)
+    print(f"✅ Ridge layer created with {len(num_voxels_list)} subject(s)")
 
     # Backbone
     # NOTE: Must set blurry_recon=True to match checkpoint structure, even though we don't use it
@@ -146,7 +161,7 @@ def load_mindeye_model(config, device):
 
     try:
         checkpoint = torch.load(outdir + f'/{tag}.pth', map_location='cpu')
-        state_dict = checkpoint['model_state_dict']
+        state_dict = checkpoint['model_state_dict']  # multisubject will be indexed 0-6 but in our case this corresponds to 2-8
         model.load_state_dict(state_dict, strict=True)  # strict=True since we now match the architecture
         del checkpoint
         print("✅ Checkpoint loaded successfully")
@@ -177,62 +192,106 @@ def load_mindeye_model(config, device):
     model.requires_grad_(False)
 
     print(f"✅ MindEye2 model loaded and ready")
-    return model, num_voxels
+    return model, num_voxels_list
 
 
-def setup_data_loader(config, subj, num_voxels, accelerator):
+def setup_data_loaders(config, subj_list):
     """
-    Setup data loader following Train.ipynb pattern.
+    Setup data loaders for all subjects following Train.ipynb pattern.
+    Returns dict of dataloaders and voxels for each subject.
     """
     data_path = config['data_path']
-    num_sessions = config['training_data']['num_sessions']
     batch_size = config['activation_extraction']['batch_size']
+    multi_subject = config['model'].get('multi_subject', False)
 
-    # Load betas (fMRI data)
-    f = h5py.File(f'{data_path}/betas_all_subj0{subj}_fp32_renorm.hdf5', 'r')
-    betas = f['betas'][:]
-    betas = torch.Tensor(betas).to("cpu").to(torch.float16)
-    voxels = {f'subj0{subj}': betas}
-    f.close()
+    # Per-subject batch size (will be concatenated across subjects)
+    batch_size_per_subj = batch_size // len(subj_list)
+    print(f"Batch size per subject: {batch_size_per_subj} (total: {batch_size})")
 
-    # Setup WebDataset
+    # Setup split function
     def my_split_by_node(urls):
         return urls
 
-    train_url = f"{data_path}/wds/subj0{subj}/train/" + "{0.." + f"{num_sessions-1}" + "}.tar"
-    print(f"Training data URL: {train_url}")
+    train_dls = {}
+    voxels_dict = {}
 
-    train_data = wds.WebDataset(train_url, resampled=True, nodesplitter=my_split_by_node)\
-        .shuffle(750, initial=1500, rng=np.random.RandomState(42))\
-        .decode("torch")\
-        .rename(behav="behav.npy", past_behav="past_behav.npy",
-                future_behav="future_behav.npy", olds_behav="olds_behav.npy")\
-        .to_tuple(*["behav", "past_behav", "future_behav", "olds_behav"])
+    # Get number of sessions per subject
+    if multi_subject:
+        nsessions_allsubj = np.array([40, 40, 32, 30, 40, 32, 40, 30])
+    else:
+        nsessions_allsubj = [config['training_data']['num_sessions']]
 
-    train_dl = torch.utils.data.DataLoader(
-        train_data,
-        batch_size=batch_size,
-        shuffle=False,
-        drop_last=False,
-        pin_memory=True
-    )
+    for s_idx, s in enumerate(subj_list):
+        print(f"\n📂 Loading data for subj0{s}...")
 
-    print(f"✅ Data loader created with batch_size={batch_size}")
+        # Load betas (fMRI data)
+        f = h5py.File(f'{data_path}/betas_all_subj0{s}_fp32_renorm.hdf5', 'r')
+        betas = f['betas'][:]
+        betas = torch.Tensor(betas).to("cpu").to(torch.float16)
+        voxels_dict[f'subj0{s}'] = betas
+        f.close()
+        print(f"  Loaded {betas.shape[0]} betas with {betas.shape[-1]} voxels")
 
-    return train_dl, voxels
+        # Determine number of sessions for this subject
+        if multi_subject:
+            num_sessions = nsessions_allsubj[s - 1]  # s is 1-indexed
+        else:
+            num_sessions = config['training_data']['num_sessions']
+
+        # Setup WebDataset
+        train_url = f"{data_path}/wds/subj0{s}/train/" + "{0.." + f"{num_sessions-1}" + "}.tar"
+        print(f"  Training data URL: {train_url}")
+
+        train_data = wds.WebDataset(train_url, resampled=True, nodesplitter=my_split_by_node)\
+            .shuffle(750, initial=1500, rng=np.random.RandomState(42))\
+            .decode("torch")\
+            .rename(behav="behav.npy", past_behav="past_behav.npy",
+                    future_behav="future_behav.npy", olds_behav="olds_behav.npy")\
+            .to_tuple(*["behav", "past_behav", "future_behav", "olds_behav"])
+
+        train_dls[f'subj0{s}'] = torch.utils.data.DataLoader(
+            train_data,
+            batch_size=batch_size_per_subj,
+            shuffle=False,
+            drop_last=False,
+            pin_memory=True
+        )
+        print(f"  ✅ Data loader created for subj0{s}")
+
+    return train_dls, voxels_dict
 
 
-def harvest_activations(config_path):
+def harvest_activations(config_path, n_gpus):
     """Main function to harvest prior_out activations."""
 
     # Load configuration
     config = load_config(config_path)
+
+    multi_subject = config['model']['multi_subject']
+    if multi_subject:
+        # Multi-subject mode: use all subjects except validation subject
+        subj_list = np.arange(1, config['model']['nsubjects'] + 1)
+        subj_list = subj_list[subj_list != config['model']['subj']]
+        num_samples_per_epoch = (750 * 40) // n_gpus
+    else:
+        # Single subject mode
+        subj_list = [config['model']['subj']]
+        num_samples_per_epoch = (750 * config['training_data']['num_sessions']) // n_gpus
+
+    print("subj_list:", subj_list)
+    print("dividing batch size by num subjects, which will be concatenated across subjects...")
+    batch_size_per_subj = config['activation_extraction']['batch_size'] // len(subj_list)
+    num_iterations_per_epoch = num_samples_per_epoch // (batch_size_per_subj * len(subj_list))
+
+    print(f"batch_size_per_subj = {batch_size_per_subj}, num_iterations = {num_iterations_per_epoch}, num_samples = {num_samples_per_epoch}")
+
     print("=" * 80)
     print("MindEye2 Activation Harvesting for SAE Training")
     print("=" * 80)
     print(f"Experiment: {config['experiment_name']}")
     print(f"Model: {config['model']['name']}")
-    print(f"Subject: {config['model']['subj']}")
+    print(f"Multi-subject: {multi_subject}")
+    print(f"Subjects: {subj_list}")
     print(f"Target dimension: {config['model']['d_model']} (CLIP embeddings)")
 
     # Setup accelerator for distributed processing
@@ -244,17 +303,17 @@ def harvest_activations(config_path):
 
     # Load model
     print("\n📦 Loading MindEye2 model...")
-    model, num_voxels = load_mindeye_model(config, device)
+    model, num_voxels_list = load_mindeye_model(config, device, subj_list)
 
-    # Setup data loader
-    print("\n📂 Setting up data loader...")
-    subj = config['model']['subj']
-    train_dl, voxels = setup_data_loader(config, subj, num_voxels, accelerator)
+    # Setup data loaders for all subjects
+    print("\n📂 Setting up data loaders...")
+    train_dls, voxels_dict = setup_data_loaders(config, subj_list)
 
-    # Prepare with accelerator
-    model, train_dl = accelerator.prepare(model, train_dl)
+    # Prepare model and dataloaders with accelerator
+    train_dls_list = [train_dls[f'subj0{s}'] for s in subj_list]
+    model, *train_dls_list = accelerator.prepare(model, *train_dls_list)
 
-    # Setup activation storage
+    # Setup activation storage (only on main process)
     print("\n💾 Setting up activation storage...")
     base_dir = Path(config['base_dir'])
     storage = FilesystemStorage(base_dir)
@@ -268,6 +327,7 @@ def harvest_activations(config_path):
         dtype=config['model']['dtype'],
         store_labels=False,  # No labels needed for SAE
         store_provenance=config['activation_extraction']['store_provenance'],  # Store image indices
+        allow_overwrite=True
     )
 
     print(f"✅ Storage initialized at: {base_dir / config['activation_extraction']['activations_dataset']}")
@@ -280,57 +340,88 @@ def harvest_activations(config_path):
     total_samples = 0
     clip_seq_dim = config['model']['clip_seq_dim']
 
+    # Create iterators for all subject dataloaders
+    train_iters = [iter(dl) for dl in train_dls_list]
+
     # Create progress bar (only on main process)
     if accelerator.is_main_process:
-        pbar = tqdm(desc="Processing batches", unit="batch")
+        pbar = tqdm(desc="Processing batches", unit="batch", total=num_iterations_per_epoch)
 
-    with torch.no_grad(), torch.cuda.amp.autocast(dtype=torch.float16):
-        for batch_idx, (behav, past_behav, future_behav, old_behav) in enumerate(train_dl):
-            try:
-                # Get voxel data and image indices
-                voxel_idx = behav[:, 0, 5].cpu().long().numpy()
-                image_idx = behav[:, 0, 0].cpu().long().numpy()  # COCO image indices
+    # Single loop: process each batch from all subjects and write immediately
+    for train_i in range(num_iterations_per_epoch):
+        try:
+            with torch.no_grad(), torch.amp.autocast('cuda', dtype=torch.float16):
+                voxel_list = []
+                image_idx_list = []
 
-                batch_voxels = voxels[f'subj0{subj}'][voxel_idx]
-                batch_voxels = torch.Tensor(batch_voxels).unsqueeze(1).to(device)
+                # Collect batches from all subjects
+                for s_idx, (s, train_iter) in enumerate(zip(subj_list, train_iters)):
+                    while True:
+                        try:
+                            behav, _, _, _ = next(train_iter)
+                        except StopIteration:
+                            # Reset iterator if we run out
+                            train_iters[s_idx] = iter(train_dls_list[s_idx])
+                            behav, _, _, _ = next(train_iters[s_idx])
 
-                # Forward through model to get prior_out
-                # This follows the inference pattern from recon_inference.ipynb
-                voxel_ridge = model.ridge(batch_voxels, 0)
-                backbone, clip_voxels, _ = model.backbone(voxel_ridge)
+                        # Get image indices
+                        image_idx = behav[:, 0, 0].cpu().long().numpy()
+                        image, image_sorted_idx = np.unique(image_idx, return_index=True)
 
-                # Get prior_out via p_sample_loop
-                # Shape: [batch_size, 256, 1664]
+                        # Skip if duplicates (hdf5 can't handle duplicate indexing)
+                        if len(image) != len(image_idx):
+                            continue
+
+                        # Valid batch, break out of while loop
+                        break
+
+                    # Load voxels for current batch, matching sorted indexing
+                    voxel_idx = behav[:, 0, 5].cpu().long().numpy()
+                    voxel_sorted_idx = voxel_idx[image_sorted_idx]
+                    voxel = voxels_dict[f'subj0{s}'][voxel_sorted_idx]
+                    voxel = torch.Tensor(voxel).unsqueeze(1).to(device)
+
+                    voxel_list.append(voxel)
+                    image_idx_list.append(image_idx)
+
+                # Process through model
+                voxel_ridge_list = [model.ridge(voxel_list[si], si) for si in range(len(subj_list))]
+                voxel_ridge = torch.cat(voxel_ridge_list, dim=0)
+                backbone, _, _ = model.backbone(voxel_ridge)
+
                 prior_out = model.diffusion_prior.p_sample_loop(
                     backbone.shape,
                     text_cond=dict(text_embed=backbone),
                     cond_scale=1.,
-                    timesteps=20  # Fast sampling for activation extraction
+                    timesteps=20
                 )
 
-                # Flatten to token-level: [batch_size, 256, 1664] -> [batch_size * 256, 1664]
-                batch_size = prior_out.shape[0]
+                # Concatenate image indices across subjects for this batch
+                image_idx_concat = np.concatenate(image_idx_list, axis=0)
+
+                # Flatten to token-level: [batch, 256, 1664] -> [batch * 256, 1664]
                 activations_flat = prior_out.reshape(-1, prior_out.shape[-1])  # [batch*256, 1664]
 
                 # Create provenance: repeat each image index 256 times (one per token)
-                # Shape: [batch_size * 256]
-                provenance_flat = np.repeat(image_idx, clip_seq_dim)
+                provenance_flat = np.repeat(image_idx_concat, clip_seq_dim)
+                loc_flat = np.tile(np.arange(clip_seq_dim), prior_out.shape[0])
 
-                # Create TokenActivations object
+                # Create TokenActivations object for this batch
                 token_activations = TokenActivations(
                     acts=activations_flat.cpu(),
                     labels=None,
-                    sequence_ids=provenance_flat if config['activation_extraction']['store_provenance'] else None,
+                    sequence_ids=list(zip(provenance_flat, loc_flat)) if config['activation_extraction']['store_provenance'] else None,
                 )
 
-                # Store activations
+                # Store activations batchwise
                 success = activation_writer.add_activations_batch(token_activations)
 
                 if success:
+                    batch_size = prior_out.shape[0]
                     total_samples += batch_size
                     total_tokens += activations_flat.shape[0]
                 else:
-                    print(f"⚠️ Failed to store batch {batch_idx}")
+                    print(f"⚠️ Failed to store batch {train_i}")
 
                 # Update progress bar
                 if accelerator.is_main_process:
@@ -344,15 +435,12 @@ def harvest_activations(config_path):
                 # Clear GPU memory
                 torch.cuda.empty_cache()
 
-            except Exception as e:
-                print(f"❌ Error processing batch {batch_idx}: {e}")
-                import traceback
-                traceback.print_exc()
-                torch.cuda.empty_cache()
-                continue
-
-    if accelerator.is_main_process:
-        pbar.close()
+        except Exception as e:
+            print(f"❌ Error processing batch {train_i}: {e}")
+            import traceback
+            traceback.print_exc()
+            torch.cuda.empty_cache()
+            continue
 
     # Finalize storage
     print("\n🔄 Finalizing activation storage...")
@@ -377,6 +465,12 @@ if __name__ == "__main__":
         default="config.yaml",
         help="Path to configuration YAML file"
     )
+    parser.add_argument(
+        "--n_gpus",
+        type=int,
+        default=1,
+        help="Number of GPUs to use"
+    )
     args = parser.parse_args()
 
-    harvest_activations(args.config)
+    harvest_activations(args.config, args.n_gpus)

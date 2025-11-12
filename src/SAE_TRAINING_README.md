@@ -45,12 +45,34 @@ fMRI Voxels → Ridge → Backbone → Diffusion Prior → prior_out [batch, 256
 - **`config.yaml`**: Central configuration for model, SAE, and training parameters
 
 ### Helper Scripts
-- **`run_harvest_distributed.sh`**: Multi-GPU activation extraction
-- **`run_full_pipeline.sh`**: Complete end-to-end pipeline
+- **`runner.py`**: Slurm cluster job submission and management (recommended)
+- **`run_harvest_distributed.sh`**: Multi-GPU activation extraction (local)
+- **`run_train_sae_distributed.sh`**: Multi-GPU SAE training (local)
+- **`run_full_pipeline.sh`**: Complete end-to-end pipeline (local)
+
+### Documentation
+- **`SAE_TRAINING_README.md`**: This file - comprehensive SAE training guide
+- **`SLURM_GUIDE.md`**: Detailed guide for using the Slurm runner
+- **`DISTRIBUTED_TRAINING.md`**: Multi-GPU training strategies and benchmarks
 
 ## Quick Start
 
-### Option 1: One Command (Recommended)
+### Option 1: Slurm Cluster (Recommended for Production)
+
+Submit jobs to a Slurm cluster using the runner:
+
+```bash
+# Full pipeline with automatic job dependencies
+python runner.py pipeline --harvest-gpus 4 --train-gpus 4
+
+# Or step by step
+python runner.py harvest --distributed 4  # Submit harvest job
+python runner.py train --gpus 4           # Submit training job
+```
+
+See [`SLURM_GUIDE.md`](SLURM_GUIDE.md) for detailed Slurm usage.
+
+### Option 2: Interactive / Local Machine
 
 Run the full pipeline with distributed activation extraction:
 
@@ -70,7 +92,13 @@ python harvest_prior_activations.py --config config.yaml
 
 2. **Train SAE**:
 ```bash
+# Single GPU
 python train_sae.py --config config.yaml
+
+# OR Multi-GPU distributed training (faster!)
+bash run_train_sae_distributed.sh 4 config.yaml
+# OR
+accelerate launch --num_processes=4 train_sae.py --config config.yaml
 ```
 
 ### Option 3: Interactive Notebook
@@ -304,9 +332,21 @@ If cosine similarity < 0.90:
 - Reduce `timesteps` in p_sample_loop (line 296 of harvest_prior_activations.py)
 
 ### Speed Up SAE Training
+- **Use multiple GPUs**: `bash run_train_sae_distributed.sh 8` (most effective!)
 - Increase `training.batch_size` (if memory allows)
 - Reduce `training.log_every` and `eval_every`
 - Disable W&B logging: set `training.experiment_tracking.enabled: false`
+
+### Distributed Training Notes
+
+**SAE Training with Multiple GPUs:**
+- Uses Accelerate's DDP (DistributedDataParallel)
+- Each GPU processes full batches independently
+- Gradients are synchronized across GPUs
+- Effective batch size = `batch_size * num_gpus` (not split)
+- Training speedup: ~linear with number of GPUs
+
+**Important:** If `goodfire_core.saes.trainer.train_sae` doesn't natively support accelerator-wrapped models, the script automatically falls back to single-process training on the main GPU. This is handled transparently with appropriate warnings.
 
 ## Advanced Usage
 

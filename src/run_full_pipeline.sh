@@ -28,8 +28,8 @@ echo ""
 echo "STEP 2/2: Training SAE..."
 echo "=========================================="
 
-# Step 2: Train SAE
-python train_sae.py --config $CONFIG
+# Step 2: Train SAE (distributed for speed)
+bash run_train_sae_distributed.sh $NUM_GPUS $CONFIG
 
 if [ $? -eq 0 ]; then
     echo ""

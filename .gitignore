@@ -11,6 +11,8 @@ slurms/
 *.safetensors
 .vscode/
 *.tar
+*.mm
+*.json
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

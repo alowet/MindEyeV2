@@ -10,8 +10,10 @@ cache_dir: "."  # Path to model checkpoints
 
 # Model configuration
 model:
-  name: "final_subj01_pretrained_40sess_24bs"  # MindEye2 checkpoint name
-  subj: 1
+  name: "final_multisubject_subj01"  # Multi-subject checkpoint with 8 ridge layers
+  subj: 1  # Validation subject (excluded from training)
+  nsubjects: 8
+  multi_subject: true
   hidden_dim: 4096
   n_blocks: 4
   clip_seq_dim: 256
@@ -24,7 +26,7 @@ model:
 training_data:
   num_sessions: 40  # Number of fMRI sessions to use
   use_webdataset: true
-  batch_size: 8  # Per-device batch size for data loading
+  batch_size: 32  # Per-device batch size for data loading
 
 # SAE architecture
 sae:

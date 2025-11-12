@@ -18,14 +18,12 @@ Usage:
 The script expects activations to be already harvested via harvest_prior_activations.py
 """
 
-import os
 import argparse
 import yaml
 from pathlib import Path
 import gc
 
 import torch
-from tqdm import tqdm
 from accelerate import Accelerator
 
 # Goodfire Core imports
@@ -113,7 +111,6 @@ def setup_callbacks(config, accelerator):
     tracking_config = config['training']['experiment_tracking']
     if tracking_config['enabled'] and tracking_config['backend'] == 'wandb' and accelerator.is_main_process:
         # Create descriptive run name
-        model_name = config['model']['name']
         subj = config['model']['subj']
         sae_config = config['sae']
 
@@ -269,7 +266,7 @@ def train_sae_pipeline(config_path):
     # If it doesn't work, we'll need to implement a custom training loop
     # For now, we'll try passing the prepared model
     try:
-        history = train_sae(
+        _history = train_sae(  # Training history (unused but returned by trainer)
             sae=sae,
             train_source=train_source,
             n_epochs=config['training']['n_epochs'],
@@ -294,7 +291,7 @@ def train_sae_pipeline(config_path):
         # Fallback: unwrap and train on main process only
         if is_main_process:
             unwrapped_sae = accelerator.unwrap_model(sae)
-            history = train_sae(
+            _history = train_sae(  # Training history (unused but returned by trainer)
                 sae=unwrapped_sae,
                 train_source=train_source,
                 n_epochs=config['training']['n_epochs'],
