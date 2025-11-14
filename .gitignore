@@ -1,6 +1,6 @@
 wandb/
 train_logs/
-slurms/
+src/slurm_jobs/*
 
 # big files
 *.hdf5
@@ -9,10 +9,16 @@ slurms/
 *.pt
 *.ckpt
 *.safetensors
+*.parquet
+*.sbatch
+*.out
+*.err
+*.log
 .vscode/
 *.tar
 *.mm
 *.json
+*.png
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

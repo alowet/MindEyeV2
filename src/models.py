@@ -254,19 +254,87 @@ class BrainDiffusionPrior(DiffusionPrior):
         pred = model_mean + nonzero_mask * (0.5 * model_log_variance).exp() * noise
         return pred, x_start
 
-    @torch.no_grad()
-    def p_sample_loop(self, *args, timesteps = None, **kwargs):
+    def p_sample_loop(self, *args, timesteps = None, differentiable = False, **kwargs):
         timesteps = default(timesteps, self.noise_scheduler.num_timesteps)
+        differentiable = default(differentiable, False)
         assert timesteps <= self.noise_scheduler.num_timesteps
         is_ddim = timesteps < self.noise_scheduler.num_timesteps
 
         if not is_ddim:
-            normalized_image_embed = self.p_sample_loop_ddpm(*args, **kwargs)
+            with torch.no_grad():
+                normalized_image_embed = self.p_sample_loop_ddpm(*args, **kwargs)
+        elif differentiable:
+            print(timesteps)
+            normalized_image_embed = self.p_sample_loop_ddim_differentiable(*args, **kwargs, timesteps = timesteps)
         else:
-            normalized_image_embed = self.p_sample_loop_ddim(*args, **kwargs, timesteps = timesteps)
+            with torch.no_grad():
+                normalized_image_embed = self.p_sample_loop_ddim(*args, **kwargs, timesteps = timesteps)
 
         # print("PS removed all image_embed_scale instances!")
         image_embed = normalized_image_embed #/ self.image_embed_scale
+        return image_embed
+
+    def p_sample_loop_ddim_differentiable(self, shape, text_cond, *, timesteps, eta = 1., cond_scale = 1.):
+        batch, device, alphas, total_timesteps = shape[0], self.device, self.noise_scheduler.alphas_cumprod_prev, self.noise_scheduler.num_timesteps
+
+        times = torch.linspace(-1., total_timesteps, steps = timesteps + 1)[:-1]
+
+        times = list(reversed(times.int().tolist()))
+        time_pairs = list(zip(times[:-1], times[1:]))
+
+        image_embed = torch.randn(shape, device = device)
+
+        x_start = None # for self-conditioning
+
+        if self.init_image_embed_l2norm:
+            image_embed = l2norm(image_embed) * self.image_embed_scale
+
+        for time, time_next in tqdm(time_pairs, desc = 'sampling loop time step'):
+            alpha = alphas[time]
+            alpha_next = alphas[time_next]
+
+            time_cond = torch.full((batch,), time, device = device, dtype = torch.long)
+
+            self_cond = x_start if self.net.self_cond else None
+
+            pred = self.net.forward_with_cond_scale(image_embed, time_cond, self_cond = self_cond, cond_scale = cond_scale, **text_cond)
+
+            # derive x0
+
+            if self.predict_v:
+                x_start = self.noise_scheduler.predict_start_from_v(image_embed, t = time_cond, v = pred)
+            elif self.predict_x_start:
+                x_start = pred
+            else:
+                x_start = self.noise_scheduler.predict_start_from_noise(image_embed, t = time_cond, noise = pred)
+
+            # clip x0 before maybe predicting noise
+
+            if not self.predict_x_start:
+                x_start.clamp_(-1., 1.)
+
+            if self.predict_x_start and self.sampling_clamp_l2norm:
+                x_start = self.l2norm_clamp_embed(x_start)
+
+            # predict noise
+
+            pred_noise = self.noise_scheduler.predict_noise_from_start(image_embed, t = time_cond, x0 = x_start)
+
+            if time_next < 0:
+                image_embed = x_start
+                continue
+
+            c1 = eta * ((1 - alpha / alpha_next) * (1 - alpha_next) / (1 - alpha)).sqrt()
+            c2 = ((1 - alpha_next) - torch.square(c1)).sqrt()
+            noise = torch.randn_like(image_embed) if time_next > 0 else 0.
+
+            image_embed = x_start * alpha_next.sqrt() + \
+                          c1 * noise + \
+                          c2 * pred_noise
+
+        if self.predict_x_start and self.sampling_final_clamp_l2norm:
+            image_embed = self.l2norm_clamp_embed(image_embed)
+
         return image_embed
 
     @torch.no_grad()

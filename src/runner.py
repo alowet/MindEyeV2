@@ -2,14 +2,14 @@
 Unified workflow runner for SAE training on MindEye2 activations using Slurm.
 
 Manages the complete workflow from activation harvesting to training using SlurmJobManager:
-- harvest: Harvest prior_out activations (single or distributed)
+- harvest: Harvest prior_out activations (single or array job)
 - train: Single-GPU SAE training
 - ddp: Multi-GPU DDP SAE training (if supported)
 - status/logs/cancel: Job management
 
 Usage:
     python runner.py harvest                      # Step 1: Harvest activations (single GPU)
-    python runner.py harvest --distributed 4      # Step 1: Harvest with 4 GPUs
+    python runner.py harvest --partitions 4      # Step 1: Harvest with 4 GPUs
     python runner.py train                        # Step 2: Train SAE (single GPU)
     python runner.py train --gpus 4               # Step 2: Train SAE (4 GPU DDP)
     python runner.py status --job-id <ID>         # Check job status
@@ -77,44 +77,40 @@ WORKSPACE = str(Path(__file__).parent)
 # JOB SUBMISSION FUNCTIONS
 # ============================================================================
 
-def submit_harvest(config: str = "config.yaml", n_gpus: int = 1):
+def submit_harvest(config: str = "config.yaml", n_partitions: int = None):
     """
-    Submit activation harvesting job.
+    Submit activation harvesting job using SLURM array for partitioning.
 
-    Can run on single GPU or distributed across multiple GPUs.
+    Each partition processes a slice of the data independently using partition keys.
+    This is more efficient than accelerate for data parallelism.
 
     Args:
         config: Path to config.yaml
-        n_gpus: Number of GPUs (1 for single GPU, 4+ for distributed)
+        n_partitions: Number of partitions (default: n_shards from config)
     """
-    if n_gpus == 1:
-        logger.info("Submitting single-GPU activation harvesting job...")
-        job_name = "mindeye2_harvest"
-        command = [
-            "uv", "run", "python",
-            "harvest_prior_activations.py",
-            "--config",
-            config,
-        ]
-    else:
-        logger.info(f"Submitting distributed activation harvesting job ({n_gpus} GPUs)...")
-        job_name = f"mindeye2_harvest_dist{n_gpus}"
-        command = [
-            "accelerate",
-            "launch",
-            f"--num_processes={n_gpus}",
-            "--mixed_precision=fp16",
-            "harvest_prior_activations.py",
-            "--config",
-            config,
-            f"--n_gpus={n_gpus}",
-        ]
+    # Load config to get n_shards if not specified
+    if n_partitions is None:
+        import yaml
+        with open(Path(BASE_DIR) / config, 'r') as f:
+            cfg = yaml.safe_load(f)
+        n_partitions = cfg['activation_extraction']['n_shards']
+
+    logger.info(f"Submitting SLURM array job for activation harvesting ({n_partitions} partitions)...")
+
+    job_name = f"mindeye2_harvest_array"
+    command = [
+        "uv", "run", "python",
+        "harvest_prior_activations.py",
+        "--config",
+        config,
+        # partition-key will come from SLURM_ARRAY_TASK_ID
+    ]
 
     job_spec = JobSpec(
         name=job_name,
         command=command,
         resources=ResourceSpec(
-            gpus=n_gpus,
+            gpus=1,  # Each partition gets 1 GPU
             cpus_per_task=SLURM_CONFIG["harvest"]["cpus_per_task"],
             mem=SLURM_CONFIG["harvest"]["mem"],
             time=SLURM_CONFIG["harvest"]["time"],
@@ -124,11 +120,13 @@ def submit_harvest(config: str = "config.yaml", n_gpus: int = 1):
             "PYTHONPATH": WORKSPACE,
             "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
         },
+        array=n_partitions,  # Number of array tasks
     )
 
     handle = job_manager.submit(job_spec)
-    logger.info(f"✅ Harvest job submitted: {handle.job_id}")
-    logger.info(f"   GPUs: {n_gpus}")
+    logger.info(f"✅ Harvest SLURM array job submitted: {handle.job_id}")
+    logger.info(f"   Partitions: {n_partitions} (array 0-{n_partitions-1})")
+    logger.info(f"   GPUs per partition: 1")
     logger.info(f"   Status: {handle.status}")
     logger.info(f"   {handle.message}")
     logger.info(f"\nTo check status: python runner.py status --job-id {handle.job_id}")
@@ -150,7 +148,7 @@ def submit_train(config: str = "config.yaml", n_gpus: int = 1):
         job_name = "mindeye2_train"
         command = [
             "uv", "run", "python",
-            "train_sae.py",
+            "train_prior_sae.py",
             "--config",
             config,
         ]
@@ -159,11 +157,10 @@ def submit_train(config: str = "config.yaml", n_gpus: int = 1):
         logger.info(f"Submitting DDP SAE training job ({n_gpus} GPUs)...")
         job_name = f"mindeye2_train_ddp{n_gpus}"
         command = [
-            "accelerate",
-            "launch",
-            f"--num_processes={n_gpus}",
-            "--mixed_precision=fp16",
-            "train_sae.py",
+            "torchrun",
+            "--nnodes=1",
+            f"--nproc_per_node={n_gpus}",   # number of GPUs per node
+            "train_prior_sae.py",
             "--config",
             config,
         ]
@@ -194,92 +191,6 @@ def submit_train(config: str = "config.yaml", n_gpus: int = 1):
     logger.info(f"To view logs:    python runner.py logs --job-id {handle.job_id}")
 
     return handle
-
-
-def submit_full_pipeline(config: str = "config.yaml", harvest_gpus: int = 4, train_gpus: int = 4):
-    """
-    Submit complete pipeline: harvest → train.
-
-    Waits for harvest to finish before submitting train.
-
-    Args:
-        config: Path to config.yaml
-        harvest_gpus: GPUs for activation harvesting
-        train_gpus: GPUs for SAE training
-    """
-    import time
-
-    logger.info("=" * 80)
-    logger.info("Submitting full MindEye2 SAE pipeline")
-    logger.info("=" * 80)
-
-    # Submit harvest job
-    logger.info("\n[1/2] Submitting harvest job...")
-    harvest_handle = submit_harvest(config=config, n_gpus=harvest_gpus)
-
-    logger.info(f"Waiting for harvest job {harvest_handle.job_id} to complete before starting training...")
-    spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
-    i = 0
-    while True:
-        handle = job_manager.status(harvest_handle.job_id)
-        status = getattr(handle, "status", None)
-        # Statuses: PENDING, RUNNING, COMPLETED, FAILED, CANCELLED
-        logger.info(f"\r{spinner[i%len(spinner)]} Harvest job {harvest_handle.job_id} status: {status}", end="", flush=True)
-        if status == "COMPLETED":
-            logger.info(f"\nHarvest job {harvest_handle.job_id} completed successfully.")
-            break
-        elif status in ("FAILED", "CANCELLED"):
-            logger.error(f"\nHarvest job {harvest_handle.job_id} did not complete successfully. Status: {status}")
-            return harvest_handle, None
-        i += 1
-        time.sleep(30)  # Poll every 30 seconds
-
-    # Submit train job after harvest finishes
-    logger.info(f"\n[2/2] Submitting training job after harvest job {harvest_handle.job_id} completes...")
-
-    job_name = f"mindeye2_train_after_harvest"
-    if train_gpus == 1:
-        command = ["python", "train_sae.py", "--config", config]
-        resources = SLURM_CONFIG["train"]
-    else:
-        command = [
-            "accelerate", "launch",
-            f"--num_processes={train_gpus}",
-            "--mixed_precision=fp16",
-            "train_sae.py", "--config", config
-        ]
-        resources = SLURM_CONFIG["train_ddp"]
-
-    job_spec = JobSpec(
-        name=job_name,
-        command=command,
-        resources=ResourceSpec(
-            gpus=train_gpus,
-            cpus_per_task=resources["cpus_per_task"],
-            mem=resources["mem"],
-            time=resources["time"],
-        ),
-        cwd=str(BASE_DIR),
-        env={
-            "PYTHONPATH": WORKSPACE,
-            "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
-        },
-        # No depends_on argument; training waits for harvest here.
-    )
-
-    train_handle = job_manager.submit(job_spec)
-
-    logger.info("\n" + "=" * 80)
-    logger.info("✅ Full pipeline submitted!")
-    logger.info("=" * 80)
-    logger.info(f"Harvest job: {harvest_handle.job_id} ({harvest_gpus} GPUs)")
-    logger.info(f"Training job: {train_handle.job_id} ({train_gpus} GPUs, submitted after harvest completion)")
-    logger.info(f"\nTo check status:")
-    logger.info(f"  python runner.py status --job-id {harvest_handle.job_id}")
-    logger.info(f"  python runner.py status --job-id {train_handle.job_id}")
-
-    return harvest_handle, train_handle
-
 
 # ============================================================================
 # JOB MANAGEMENT FUNCTIONS
@@ -320,16 +231,13 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  # Harvest activations
-  python runner.py harvest                           # Single GPU
-  python runner.py harvest --distributed 4           # 4 GPUs distributed
+  # Harvest activations (SLURM array job with partitions)
+  python runner.py harvest                           # Default partitions from config
+  python runner.py harvest --partitions 20           # 20 partitions (20 GPUs)
 
   # Train SAE
   python runner.py train                             # Single GPU
   python runner.py train --gpus 4                    # 4 GPUs DDP
-
-  # Full pipeline
-  python runner.py pipeline --harvest-gpus 4 --train-gpus 4
 
   # Job management
   python runner.py status --job-id 12345
@@ -350,10 +258,10 @@ Examples:
         help="Path to config.yaml (default: config.yaml)",
     )
     parser.add_argument(
-        "--distributed",
+        "--partitions",
         type=int,
         metavar="N",
-        help="Number of GPUs for distributed harvest (default: 1)",
+        help="Number of partitions for harvest array job (default: n_shards from config)",
     )
     parser.add_argument(
         "--gpus",
@@ -362,20 +270,7 @@ Examples:
         metavar="N",
         help="Number of GPUs for training (default: 1)",
     )
-    parser.add_argument(
-        "--harvest-gpus",
-        type=int,
-        default=4,
-        metavar="N",
-        help="Number of GPUs for harvest in pipeline mode (default: 4)",
-    )
-    parser.add_argument(
-        "--train-gpus",
-        type=int,
-        default=4,
-        metavar="N",
-        help="Number of GPUs for training in pipeline mode (default: 4)",
-    )
+
     parser.add_argument(
         "--job-id",
         type=str,
@@ -386,18 +281,10 @@ Examples:
 
     # Dispatch commands
     if args.command == "harvest":
-        n_gpus = args.distributed if args.distributed else 1
-        submit_harvest(config=args.config, n_gpus=n_gpus)
+        submit_harvest(config=args.config, n_partitions=args.partitions)
 
     elif args.command == "train":
         submit_train(config=args.config, n_gpus=args.gpus)
-
-    elif args.command == "pipeline":
-        submit_full_pipeline(
-            config=args.config,
-            harvest_gpus=args.harvest_gpus,
-            train_gpus=args.train_gpus,
-        )
 
     elif args.command == "status":
         if not args.job_id:

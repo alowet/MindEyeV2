@@ -1,0 +1,34 @@
+# Example pipeline configuration for running the max-activation exemplar pipeline.
+# Copy this file and customize the paths, resource limits, and tracker settings
+# for your Digipath deployment before submitting jobs.
+dataset:
+  activation_granularity: "token"
+  path: /mnt/polished-lake/home/alowet/MindEyeV2/src/prior_out_activations
+  metadata_file: dataset.json
+  batch_size: 4096
+  # Uncomment and edit the next line to limit processing to specific partitions.
+  # selected_partitions: ["partition-000", "partition-001"]
+  seed: 123
+sae:
+  class_path: goodfire_core.saes.models.BatchTopKSAE
+  checkpoint_path: /mnt/polished-lake/home/alowet/MindEyeV2/src/sae_checkpoints/final_batch_topk_sae_k_64_expansion_4x_lr_0_0003.pt
+tracker:
+  threshold: 0.0
+  # percentiles:
+  #   # The keys here are abitrary (they will be values in a 'type' column of the output dataset).
+  #   # The values determine the percentile to track.
+  #   p10: 0.10
+  #   p50: 0.50
+  #   p75: 0.75
+  max_k: 100
+  # pct_k: 20
+  track_fire_rate: true
+  # bands:
+  #   alpha: 0.1
+  #   beta: 0.01
+output:
+  run_dir: /mnt/polished-lake/home/alowet/MindEyeV2/src/max_act_run
+run:
+  # Set to 0 to process the entire dataset without a token cap.
+  max_tokens_total: 10000000
+  num_workers: 4

@@ -12,6 +12,7 @@ cache_dir: "."  # Path to model checkpoints
 model:
   name: "final_multisubject_subj01"  # Multi-subject checkpoint with 8 ridge layers
   subj: 1  # Validation subject (excluded from training)
+  subj_list: [2,3,4,5,6,7,8]  # List of subjects to train on; ridge has adapters for each
   nsubjects: 8
   multi_subject: true
   hidden_dim: 4096
@@ -31,10 +32,10 @@ training_data:
 # SAE architecture
 sae:
   d_in: 1664  # CLIP embedding dimension
-  expansion_factor: 8  # 1664 * 8 = 13,312 features
-  k: 64  # TopK sparsity
+  expansion_factor: 4  # 1664 * 4 = 6,656 features
+  k: 16  # TopK sparsity
   aux_k: 256  # Auxiliary sparsity for dead feature revival
-  dead_feature_threshold: 100000  # Consider feature dead after this many steps
+  dead_feature_threshold: 100000  # Consider feature dead after this many samples
   normalize_decoder: true
   normalization_constant: 1.0
   device: "cuda"
@@ -42,9 +43,9 @@ sae:
 # Training configuration
 training:
   # Core training parameters
-  n_epochs: 1  # Single epoch for initial training
-  # batch_size: 32768  # Original value for text tokens
-  batch_size: 8192  # Reduced: fMRI has ~30k tokens vs millions for text, still sufficient for stable gradients
+  n_epochs: 5  # Try 5 epochs for initial training
+  batch_size: 65536  # Original value for text tokens
+  # batch_size: 8192  # Reduced: fMRI has ~30k tokens vs millions for text, still sufficient for stable gradients
   # learning_rate: 5e-5  # Original for text
   learning_rate: 3e-4  # Increased: smaller dataset needs higher LR for single epoch convergence
   weight_decay: 0.01  # Unchanged: standard value for SAE training
@@ -67,7 +68,7 @@ training:
   # log_every: 10  # Original: too frequent for smaller dataset
   log_every: 50  # Reduced logging frequency to reduce overhead
   eval_every: 1000  # Periodic detailed evaluation
-  save_every: 1
+  save_every: 1  # Save every epoch
 
   # Experiment tracking
   experiment_tracking:
