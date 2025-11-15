@@ -19,6 +19,7 @@ src/slurm_jobs/*
 *.mm
 *.json
 *.png
+*.gif
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
